@@ -63,6 +63,7 @@
 #include <QMouseEvent>
 #include <QLinearGradient>
 #include <QPainter>
+#include <QPaintEngine>
 #include <QPixmap>
 #include <QVariantAnimation>
 #include <QTimer>
@@ -92,6 +93,17 @@ KDecoration3::DecorationButtonType buttonTypeFromArgs(const QVariantList &args)
 Decoration *decorationFromArgs(const QVariantList &args)
 {
     return args.value(1).value<Decoration *>();
+}
+
+qreal gtkSvgPixelRatio(bool isGtkButton, const QPainter *painter)
+{
+    // kde-gtk-config exports each button as a 50x50 SVG, displayed by GTK at
+    // 18x18 logical pixels. Snap to the final display grid, not the SVG canvas.
+    constexpr qreal gtkSvgCanvasWidth = 50.0;
+    constexpr qreal gtkIconDisplayWidth = 18.0;
+    return isGtkButton && painter && painter->paintEngine()
+            && painter->paintEngine()->type() == QPaintEngine::SVG
+        ? gtkIconDisplayWidth / gtkSvgCanvasWidth : 0.0;
 }
 
 }   
@@ -465,7 +477,8 @@ void Button::paintMenuButton(QPainter *painter, Decoration *deco)
     // keep the content centered in the caption row when the button is extended upwards
     const QRectF contentRect = contentArea().translated(0, deco->menuExtension() / 2.0);
 
-    PixelSnapper snapper(painter);
+    const qreal svgPixelRatio = gtkSvgPixelRatio(m_isGtkButton, painter);
+    PixelSnapper snapper(painter, svgPixelRatio);
 
     // TextButton is special, so we don't scale the painter
     if (auto textButton = qobject_cast<TextButton*>(this)) {
@@ -491,7 +504,7 @@ void Button::paintMenuButton(QPainter *painter, Decoration *deco)
     m_penScale = 1.5;
     setPenWidth(painter, m_penScale, false);
 
-    PixelSnapper iconSnapper(painter);
+    PixelSnapper iconSnapper(painter, svgPixelRatio);
     paintIcon(painter, QRectF(-9, -9, 18, 18), iconSnapper);
 }
 
@@ -705,7 +718,7 @@ void Button::setPenWidth(QPainter *painter, const qreal scale, bool snapped)
     pen.setJoinStyle(Qt::MiterJoin);
     
     const qreal nominalLocalWidth = PenWidth::Symbol * scale;
-    PixelSnapper snapper(painter);
+    PixelSnapper snapper(painter, gtkSvgPixelRatio(m_isGtkButton, painter));
 
     if (snapped) {
         pen.setWidthF(snapper.snappedPenWidth(nominalLocalWidth));
