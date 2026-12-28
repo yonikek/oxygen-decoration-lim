@@ -1030,7 +1030,8 @@ qreal Decoration::borderSize(bool bottom) const
     const int baseSize = settings()->smallSpacing();
     switch (settings()->borderSize()) {
     case KDecoration3::BorderSize::None:
-        return 0;
+        // KWin needs a one-pixel border for the decoration outline to render.
+        return 1;
     case KDecoration3::BorderSize::NoSides:
         return bottom ? qMax(4, baseSize) : 0;
     default:
