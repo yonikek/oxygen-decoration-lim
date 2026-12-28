@@ -1,4 +1,4 @@
-![locally integrated menu](data/lim.png)
+![locally integrated menu](data/lim-dual.png)
 
 # oxygen-decoration-lim
 
