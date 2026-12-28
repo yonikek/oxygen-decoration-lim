@@ -28,6 +28,7 @@
 # =========================
 
 result/
+result
 build/
 build-*/
 build_*/
