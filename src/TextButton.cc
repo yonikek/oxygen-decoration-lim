@@ -61,12 +61,17 @@ void TextButton::paintIcon(QPainter *painter, const QRectF &iconRect, const Pixe
     const Qt::TextFlag mnemonicFlag = isAltPressed ? Qt::TextShowMnemonic : Qt::TextHideMnemonic;
     const int flags = mnemonicFlag | Qt::AlignCenter | Qt::TextSingleLine;
 
+    // Keep fractional positioning in the painter transform rather than in
+    // Qt's text layout, which can otherwise clip at fractional coordinates.
+    painter->translate(snappedRect.topLeft());
+    const QRectF textRect(QPointF(), snappedRect.size());
+
     // Oxygen-style light "contrast" copy of the text, one pixel below
     painter->setPen(OxygenHelper::self()->calcLightColor(deco->titleBarBackgroundColor()));
-    painter->drawText(snappedRect.translated(0, 1), flags, m_text);
+    painter->drawText(textRect.translated(0, 1), flags, m_text);
 
     painter->setPen(foregroundColor());
-    painter->drawText(snappedRect, flags, m_text);
+    painter->drawText(textRect, flags, m_text);
 }
 
 QSizeF TextButton::getTextSize() const
