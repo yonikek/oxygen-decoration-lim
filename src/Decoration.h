@@ -220,6 +220,7 @@ private:
     QPointF m_lastHoverPos;
     bool m_titleBarHoverActive = false;
     bool m_tabletMode = false;
+    bool m_tabletModeInitialized = false;
 
     // Animated transition between the active and inactive look (0 = inactive, 1 = active)
     QVariantAnimation *m_activeAnimation = nullptr;

@@ -303,6 +303,10 @@ bool Decoration::init()
     }
 
     const auto *decoratedClient = window();
+    connect(decoratedClient, &KDecoration3::DecoratedWindow::resizeableChanged,
+            this, &Decoration::updateResizeBorders);
+    connect(decoratedClient, &KDecoration3::DecoratedWindow::maximizeableChanged,
+            this, &Decoration::updateResizeBorders);
 
     // KWin can start an interactive move while the button is still held
     // stationary. Cancel button actions on an actual step, without depending
@@ -400,7 +404,6 @@ bool Decoration::init()
             this, &Decoration::updateButtonsGeometryDelayed);
      
     updateBordersCornersBlurShadow();
-    updateResizeBorders();
     updateTitleBar();
     updateButtonsGeometryDelayed(); // avoid wrong geometry (for example Spectacle)
 
@@ -428,7 +431,7 @@ bool Decoration::init()
         auto *call = new QDBusPendingCallWatcher(dbus.asyncCall(message), this);
         connect(call, &QDBusPendingCallWatcher::finished, this, [this, call]() {
             QDBusPendingReply<QDBusVariant> reply = *call;
-            if (!reply.isError()) {
+            if (!reply.isError() && !m_tabletModeInitialized) {
                 onTabletModeChanged(reply.value().variant().toBool());
             }
             call->deleteLater();
@@ -647,22 +650,19 @@ void Decoration::updateBordersCornersBlurShadow()
 
 void Decoration::updateResizeBorders()
 {
-    // extended resize area, as in Oxygen
-    const qreal extSize = settings()->largeSpacing();
-    qreal extSides = 0;
-    qreal extBottom = 0;
-    if (isShadowOnly() || hasNoBorders()) {
-        if (!isMaximizedHorizontally()) {
-            extSides = extSize;
-        }
-        if (!isMaximizedVertically()) {
-            extBottom = extSize;
-        }
-    } else if (hasNoSideBorders() && !isMaximizedHorizontally()) {
-        extSides = extSize;
+    QMarginsF borders;
+    if (window()->isResizeable()) {
+        // Use a wider hit target in tablet mode, snapped to the physical pixel
+        // grid. Preserve Oxygen's edge-specific behavior for borderless styles.
+        const qreal spacing = settings()->largeSpacing() * (m_tabletMode ? 2 : 1);
+        const qreal extender = KDecoration3::snapToPixelGrid(spacing, window()->nextScale());
+        const bool extendSides = m_tabletMode || isShadowOnly() || hasNoBorders() || hasNoSideBorders();
+        const bool extendBottom = m_tabletMode || isShadowOnly() || hasNoBorders();
+        const qreal horizontal = !isMaximizedHorizontally() && extendSides ? extender : 0;
+        const qreal bottom = !isMaximizedVertically() && extendBottom ? extender : 0;
+        borders = QMarginsF(horizontal, 0, horizontal, bottom);
     }
-
-    setResizeOnlyBorders(QMarginsF(extSides, 0, extSides, extBottom));
+    setResizeOnlyBorders(borders);
 }
 
 void Decoration::updateTitleBar()
@@ -1488,12 +1488,13 @@ void Decoration::onTabletModeChanged(bool mode)
 {
 #if HAVE_WAYLAND
     if (KWindowSystem::isPlatformWayland()) {
+        // A signal takes precedence over a late initial property reply.
+        m_tabletModeInitialized = true;
         if (m_tabletMode == mode) {
             return;
         }
         m_tabletMode = mode;
         updateBordersCornersBlurShadow();
-        updateResizeBorders();
         updateTitleBar();
         updateButtonsGeometryDelayed();
         update();
