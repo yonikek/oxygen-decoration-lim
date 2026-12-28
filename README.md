@@ -1,3 +1,5 @@
+![locally integrated menu](data/lim.png)
+
 # oxygen-decoration-lim
 
 A KWin window decoration (KDecoration3) that looks like **Oxygen** and keeps the
