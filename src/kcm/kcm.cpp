@@ -39,6 +39,11 @@ OxygenDecorationLimKCM::OxygenDecorationLimKCM(QObject *parent, const KPluginMet
                                          i18n("Center (Full Width)"),
                                          i18n("Right"),
                                          i18n("Hidden")});
+    m_ui->kcfg_ButtonSize->addItems({i18n("Tiny"),
+                                     i18n("Small"),
+                                     i18n("Default"),
+                                     i18n("Large"),
+                                     i18n("Very Large")});
 
 
     
@@ -53,6 +58,7 @@ OxygenDecorationLimKCM::~OxygenDecorationLimKCM() = default;
 void OxygenDecorationLimKCM::setupConnections()
 {
     connect(m_ui->kcfg_TitleAlignment, &QComboBox::currentIndexChanged, this, &OxygenDecorationLimKCM::updateChanged);
+    connect(m_ui->kcfg_ButtonSize, &QComboBox::currentIndexChanged, this, &OxygenDecorationLimKCM::updateChanged);
     connect(m_ui->kcfg_MenuAlwaysShow, &QCheckBox::toggled, this, &OxygenDecorationLimKCM::updateChanged);
     connect(m_ui->kcfg_MenuAlwaysShow, &QCheckBox::toggled, this, [this](bool checked) {
         if (!checked) {
@@ -118,6 +124,7 @@ void OxygenDecorationLimKCM::load()
 void OxygenDecorationLimKCM::loadUIFromSettings(const OxygenLim::InternalSettings &settings)
 {
     m_ui->kcfg_TitleAlignment->setCurrentIndex(settings.titleAlignment());
+    m_ui->kcfg_ButtonSize->setCurrentIndex(settings.buttonSize());
     m_ui->kcfg_MenuAlwaysShow->setChecked(settings.menuAlwaysShow());
     m_ui->kcfg_ShowCaptionOnHover->setChecked(settings.showCaptionOnHover());
     m_ui->kcfg_ShowCaptionOnHover->setEnabled(settings.menuAlwaysShow());
@@ -160,6 +167,7 @@ void OxygenDecorationLimKCM::save()
     m_ui->exceptionsWidget->save();
 
     m_settings->setTitleAlignment(m_ui->kcfg_TitleAlignment->currentIndex());
+    m_settings->setButtonSize(m_ui->kcfg_ButtonSize->currentIndex());
     m_settings->setMenuAlwaysShow(m_ui->kcfg_MenuAlwaysShow->isChecked());
     m_settings->setShowCaptionOnHover(m_ui->kcfg_ShowCaptionOnHover->isChecked());
     m_settings->setSearchEnabled(m_ui->kcfg_SearchEnabled->isChecked());
@@ -218,6 +226,7 @@ void OxygenDecorationLimKCM::defaults()
 bool OxygenDecorationLimKCM::isChanged() const
 {
     if (m_ui->kcfg_TitleAlignment->currentIndex() != m_settings->titleAlignment()) return true;
+    if (m_ui->kcfg_ButtonSize->currentIndex() != m_settings->buttonSize()) return true;
     if (m_ui->kcfg_MenuAlwaysShow->isChecked() != m_settings->menuAlwaysShow()) return true;
     if (m_ui->kcfg_ShowCaptionOnHover->isChecked() != m_settings->showCaptionOnHover()) return true;
     if (m_ui->kcfg_SearchEnabled->isChecked() != m_settings->searchEnabled()) return true;

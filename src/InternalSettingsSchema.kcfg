@@ -16,6 +16,17 @@
             <default>AlignCenterFullWidth</default>
         </entry>
 
+        <entry name="ButtonSize" type="Enum">
+            <choices>
+                <choice name="ButtonTiny" />
+                <choice name="ButtonSmall" />
+                <choice name="ButtonDefault" />
+                <choice name="ButtonLarge" />
+                <choice name="ButtonVeryLarge" />
+            </choices>
+            <default>ButtonDefault</default>
+        </entry>
+
         <entry name="HideCaptionWhenLimitedSpace" type="Bool">
             <default>true</default>
         </entry>

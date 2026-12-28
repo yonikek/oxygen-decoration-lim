@@ -968,9 +968,22 @@ bool Decoration::showCaptionOnHover() const
 
 int Decoration::buttonHeight() const
 {
-    // oxygen icons were always slightly larger
+    // Oxygen icons were always slightly larger. Keep the tablet-mode scaling
+    // while allowing the same button-size choices as upstream Oxygen.
     const int baseSize = (m_tabletMode ? settings()->gridUnit() * 2 : settings()->gridUnit()) + 2;
-    return baseSize * 2;
+    switch (m_internalSettings ? m_internalSettings->buttonSize() : InternalSettings::ButtonDefault) {
+    case InternalSettings::ButtonTiny:
+        return baseSize;
+    case InternalSettings::ButtonSmall:
+        return baseSize * 1.5;
+    default:
+    case InternalSettings::ButtonDefault:
+        return baseSize * 2;
+    case InternalSettings::ButtonLarge:
+        return baseSize * 2.5;
+    case InternalSettings::ButtonVeryLarge:
+        return baseSize * 3.5;
+    }
 }
 
 qreal Decoration::captionHeight() const
