@@ -26,7 +26,7 @@
 #include <QKeyEvent>
 #include <QPointer>
 #include <QSet>
-#include <QTime>
+#include <QSharedPointer>
 #include <QTimer>
 #include <QToolButton>
 #include <QWidgetAction>
@@ -39,38 +39,34 @@
 // Generated
 #include "dbusmenu_interface.h"
 
-// #define BENCHMARK
-#ifdef BENCHMARK
-static QTime sChrono;
-#endif
-
-#define DMRETURN_IF_FAIL(cond)                                                                                                                                 \
-    if (!(cond)) {                                                                                                                                             \
-        qCWarning(DBUSMENUQT) << "Condition failed: " #cond;                                                                                                   \
-        return;                                                                                                                                                \
-    }
-
 static constexpr auto DBUSMENU_PROPERTY_ID = "_dbusmenu_id";
+static constexpr auto DBUSMENU_PROPERTY_ROOT_ID = "_dbusmenu_root_id";
 static constexpr auto DBUSMENU_PROPERTY_LABEL = "_dbusmenu_label";
 static constexpr auto DBUSMENU_PROPERTY_ICON_NAME = "_dbusmenu_icon_name";
 static constexpr auto DBUSMENU_PROPERTY_ICON_DATA_HASH = "_dbusmenu_icon_data_hash";
+static constexpr auto DBUSMENU_PROPERTY_GENERATION = "_dbusmenu_layout_generation";
+static constexpr auto DBUSMENU_PROPERTY_MENU = "_dbusmenu_request_menu";
+static constexpr auto DBUSMENU_PROPERTY_PENDING = "_dbusmenu_update_pending";
 
 static constexpr int MAX_ACTIONS_PER_MENU = 1000;
-static constexpr int MAX_TOTAL_ACTIONS = 5000;
+static constexpr int MAX_TOTAL_ACTIONS = DBusMenuLimits::MaxActions;
 
-static QAction *createKdeTitle(const QAction *action, QWidget *parent)
+static QAction *createKdeTitle(QWidget *parent)
 {
     QToolButton *titleWidget = new QToolButton(nullptr);
     QFont font = titleWidget->font();
     font.setBold(true);
     titleWidget->setFont(font);
-    titleWidget->setIcon(action->icon());
-    titleWidget->setText(action->text());
     titleWidget->setDown(true);
     titleWidget->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
 
     QWidgetAction *titleAction = new QWidgetAction(parent);
     titleAction->setDefaultWidget(titleWidget);
+    // Keep the heading in sync without binding clicks to QAction::trigger().
+    QObject::connect(titleAction, &QAction::changed, titleWidget, [titleAction, titleWidget] {
+        titleWidget->setIcon(titleAction->icon());
+        titleWidget->setText(titleAction->text());
+    });
     return titleAction;
 }
 
@@ -85,15 +81,59 @@ public:
     ActionForId m_actionForId;
     QTimer m_pendingLayoutUpdateTimer;
 
-    QSet<int> m_idsRefreshedByAboutToShow;
     QSet<int> m_pendingLayoutUpdates;
     QPointer<QObject> m_activationRequest;
 
+    void finishActivationRequest(QObject *request)
+    {
+        if (!request) {
+            return;
+        }
+
+        // A completed request may remain alive until DeferredDelete is
+        // processed. Disconnect it immediately so it cannot handle later
+        // menu updates during that interval.
+        QObject::disconnect(q, nullptr, request, nullptr);
+
+        if (m_activationRequest == request) {
+            m_activationRequest.clear();
+        }
+        request->deleteLater();
+    }
+
+    void cancelActivationRequest()
+    {
+        const QPointer<QObject> request = m_activationRequest;
+        m_activationRequest.clear();
+        delete request.data();
+    }
+
+    void stampRequest(QDBusPendingCallWatcher *watcher, QMenu *menu)
+    {
+        const quint64 generation = menu->property(DBUSMENU_PROPERTY_GENERATION).toULongLong() + 1;
+        menu->setProperty(DBUSMENU_PROPERTY_GENERATION, generation);
+        watcher->setProperty(DBUSMENU_PROPERTY_GENERATION, generation);
+        watcher->setProperty(DBUSMENU_PROPERTY_MENU, QVariant::fromValue(QPointer<QMenu>(menu)));
+    }
+
+    QMenu *menuForRequest(QDBusPendingCallWatcher *watcher) const
+    {
+        const auto menu = watcher->property(DBUSMENU_PROPERTY_MENU).value<QPointer<QMenu>>();
+        if (!menu || menuForId(watcher->property(DBUSMENU_PROPERTY_ID).toInt()) != menu
+            || menu->property(DBUSMENU_PROPERTY_GENERATION) != watcher->property(DBUSMENU_PROPERTY_GENERATION)) {
+            return nullptr;
+        }
+        return menu;
+    }
+
     QDBusPendingCallWatcher *refresh(int id)
     {
+        QMenu *menu = menuForId(id);
+        if (!menu) return nullptr;
         const auto call = m_interface->GetLayout(id, 1, QStringList());
         QDBusPendingCallWatcher *watcher = new QDBusPendingCallWatcher(call, q);
         watcher->setProperty(DBUSMENU_PROPERTY_ID, id);
+        stampRequest(watcher, menu);
         QObject::connect(watcher, &QDBusPendingCallWatcher::finished, q, &DBusMenuImporter::slotGetLayoutFinished);
 
         return watcher;
@@ -106,18 +146,12 @@ public:
         return menu;
     }
 
-    /**
-     * Init all the immutable action properties here
-     * TODO: Document immutable properties?
-     *
-     * Note: we remove properties we handle from the map (using QMap::take()
-     * instead of QMap::value()) to avoid warnings about these properties in
-     * updateAction()
-     */
+    // Initialize the action's structure before applying mutable properties.
     QAction *createAction(int id, const QVariantMap &_map, QWidget *parent)
     {
         QVariantMap map = _map;
-        QAction *action = new QAction(parent);
+        const bool isKdeTitle = map.take(QStringLiteral("x-kde-title")).toBool();
+        QAction *action = isKdeTitle ? createKdeTitle(parent) : new QAction(parent);
         action->setProperty(DBUSMENU_PROPERTY_ID, id);
 
         const QString type = map.take(QStringLiteral("type")).toString();
@@ -139,32 +173,58 @@ public:
             }
         }
 
-        const bool isKdeTitle = map.take(QStringLiteral("x-kde-title")).toBool();
         updateAction(action, map);
-
-        if (isKdeTitle) {
-            QAction *oldAction = action;
-            action = createKdeTitle(oldAction, parent);
-            oldAction->deleteLater();
-        }
 
         return action;
     }
 
+    // Retired widgets may live until deferred deletion, but their IDs must
+    // stop resolving immediately, including those of owned descendants.
+    void forgetAction(QAction *action)
+    {
+        QList<QAction *> pending{action};
+        while (!pending.isEmpty()) {
+            QAction *current = pending.takeLast();
+            if (QMenu *subMenu = current->menu()) {
+                for (QAction *child : subMenu->actions()) {
+                    if (child->parent() == subMenu) pending.append(child);
+                }
+            }
+            const int id = current->property(DBUSMENU_PROPERTY_ID).toInt();
+            auto it = m_actionForId.find(id);
+            if (it != m_actionForId.end() && it.value() == current) {
+                m_actionForId.erase(it);
+            }
+        }
+    }
+
     /**
-     * Update mutable properties of an action.
+     * Apply a complete layout's mutable properties, including omitted defaults.
      *
      * @param action the action to update
      * @param map holds the property values
      */
     void updateAction(QAction *action, const QVariantMap &map)
     {
-        for (auto it = map.constBegin(); it != map.constEnd(); ++it) {
-            const QString &key = it.key();
-            if (key == QLatin1StringView("type") || key == QLatin1StringView("toggle-type") || key == QLatin1StringView("children-display")) {
-                continue;
+        for (const auto key : {"label", "enabled", "visible", "toggle-state", "shortcut"}) {
+            const QString property = QLatin1StringView(key);
+            updateActionProperty(action, property, map.value(property));
+        }
+
+        // Select the icon source before updating it: clearing an absent source
+        // must not erase the icon supplied by the other source.
+        const QVariant iconName = map.value(QStringLiteral("icon-name"));
+        if (!iconName.toString().isEmpty()) {
+            updateActionIconByName(action, iconName);
+        } else {
+            const QVariant iconData = map.value(QStringLiteral("icon-data"));
+            if (iconData.toByteArray().isEmpty()) {
+                action->setProperty(DBUSMENU_PROPERTY_ICON_NAME, QVariant());
+                action->setProperty(DBUSMENU_PROPERTY_ICON_DATA_HASH, QVariant());
+                action->setIcon(QIcon());
+            } else {
+                updateActionIconByData(action, iconData);
             }
-            updateActionProperty(action, key, it.value());
         }
     }
 
@@ -173,19 +233,19 @@ public:
         if (key == QLatin1StringView("label")) {
             updateActionLabel(action, value);
         } else if (key == QLatin1StringView("enabled")) {
-            updateActionEnabled(action, value);
+            action->setEnabled(value.isValid() ? value.toBool() : true);
         } else if (key == QLatin1StringView("toggle-state")) {
-            updateActionChecked(action, value);
+            if (action->isCheckable()) {
+                action->setChecked(value.toInt() == 1);
+            }
         } else if (key == QLatin1StringView("icon-name")) {
             updateActionIconByName(action, value);
         } else if (key == QLatin1StringView("icon-data")) {
             updateActionIconByData(action, value);
         } else if (key == QLatin1StringView("visible")) {
-            updateActionVisible(action, value);
+            action->setVisible(value.isValid() ? value.toBool() : true);
         } else if (key == QLatin1StringView("shortcut")) {
             updateActionShortcut(action, value);
-        } else {
-            // qDebug(DBUSMENUQT) << "Unhandled property update" << key;
         }
     }
 
@@ -199,18 +259,6 @@ public:
         action->setText(text);
     }
 
-    void updateActionEnabled(QAction *action, const QVariant &value)
-    {
-        action->setEnabled(value.isValid() ? value.toBool() : true);
-    }
-
-    void updateActionChecked(QAction *action, const QVariant &value)
-    {
-        if (action->isCheckable() && value.isValid()) {
-            action->setChecked(value.toInt() == 1);
-        }
-    }
-
     void updateActionIconByName(QAction *action, const QVariant &value)
     {
         const QString iconName = value.toString();
@@ -218,6 +266,7 @@ public:
         if (previous == iconName) {
             return;
         }
+        action->setProperty(DBUSMENU_PROPERTY_ICON_DATA_HASH, QVariant());
         action->setProperty(DBUSMENU_PROPERTY_ICON_NAME, iconName);
         if (iconName.isEmpty()) {
             action->setIcon(QIcon());
@@ -234,23 +283,22 @@ public:
         if (previousDataHash == dataHash) {
             return;
         }
+        action->setProperty(DBUSMENU_PROPERTY_ICON_NAME, QVariant());
         action->setProperty(DBUSMENU_PROPERTY_ICON_DATA_HASH, dataHash);
         QPixmap pix;
         if (!pix.loadFromData(data)) {
-            // qDebug(DBUSMENUQT) << "Failed to decode icon-data property for action" << action->text();
             action->setIcon(QIcon());
             return;
         }
         action->setIcon(QIcon(pix));
     }
 
-    void updateActionVisible(QAction *action, const QVariant &value)
-    {
-        action->setVisible(value.isValid() ? value.toBool() : true);
-    }
-
     void updateActionShortcut(QAction *action, const QVariant &value)
     {
+        if (!value.isValid()) {
+            action->setShortcut(QKeySequence());
+            return;
+        }
         QDBusArgument arg = value.value<QDBusArgument>();
         DBusMenuShortcut dmShortcut;
         arg >> dmShortcut;
@@ -296,7 +344,8 @@ DBusMenuImporter::DBusMenuImporter(const QString &service, const QString &path, 
         d->slotItemsPropertiesUpdated(updatedList, removedList);
     });
 
-    d->refresh(0);
+    // Creating the root menu can call a derived importer's createMenu().
+    QMetaObject::invokeMethod(this, [this] { d->refresh(0); }, Qt::QueuedConnection);
 }
 
 DBusMenuImporter::~DBusMenuImporter()
@@ -305,7 +354,7 @@ DBusMenuImporter::~DBusMenuImporter()
     // leave enough time for the menu to finish what it was doing, for example
     // if it was being displayed.
     if (d->m_menu) {
-        // If StatusNotifierItemSource is gone before PlasmaDBusMenuImporter::menuUpdated, there is no menu
+        // The root is created lazily and may not have been requested yet.
         d->m_menu->deleteLater();
     }
 }
@@ -313,8 +362,27 @@ DBusMenuImporter::~DBusMenuImporter()
 void DBusMenuImporter::slotLayoutUpdated(uint revision, int parentId)
 {
     Q_UNUSED(revision)
-    d->m_idsRefreshedByAboutToShow.remove(parentId);
-    d->m_pendingLayoutUpdates << parentId;
+    QSet<int> ids{parentId};
+    QSet<int> loadedMenus;
+    if (d->m_menu && d->m_menu->property(DBUSMENU_PROPERTY_ROOT_ID).isValid()) loadedMenus.insert(0);
+    // Referenced GMenu roots are not actions; resolve them through live menus.
+    for (auto it = d->m_actionForId.cbegin(); it != d->m_actionForId.cend(); ++it) {
+        QMenu *menu = it.value()->menu();
+        if (!menu || !menu->property(DBUSMENU_PROPERTY_ROOT_ID).isValid()) continue;
+        loadedMenus.insert(it.key());
+        if (menu->property(DBUSMENU_PROPERTY_ROOT_ID) == QVariant(parentId)) {
+            ids.insert(it.key());
+        }
+    }
+    // Flattened GMenu sections have no corresponding action or returned root.
+    if (ids.size() == 1 && !d->menuForId(parentId)) ids.unite(loadedMenus);
+    for (int id : std::as_const(ids)) {
+        if (QMenu *menu = d->menuForId(id)) {
+            menu->setProperty(DBUSMENU_PROPERTY_GENERATION, menu->property(DBUSMENU_PROPERTY_GENERATION).toULongLong() + 1);
+            menu->setProperty(DBUSMENU_PROPERTY_PENDING, false);
+        }
+    }
+    d->m_pendingLayoutUpdates.unite(ids);
     if (!d->m_pendingLayoutUpdateTimer.isActive()) {
         d->m_pendingLayoutUpdateTimer.start();
     }
@@ -397,7 +465,7 @@ void DBusMenuImporter::slotItemActivationRequested(int id, uint /*timestamp*/)
     connect(watcher, &QDBusPendingCallWatcher::finished, request, [this, request, id](QDBusPendingCallWatcher *finished) {
         const QDBusPendingReply<uint, DBusMenuLayoutItem> reply = *finished;
         finished->deleteLater();
-        if (reply.isError()) { request->deleteLater(); return; }
+        if (reply.isError()) { d->finishActivationRequest(request); return; }
         QList<int> path;
         int remaining = MAX_TOTAL_ACTIONS;
         std::function<bool(const DBusMenuLayoutItem &, int)> find = [&](const DBusMenuLayoutItem &item, int depth) {
@@ -411,38 +479,46 @@ void DBusMenuImporter::slotItemActivationRequested(int id, uint /*timestamp*/)
             path.removeLast();
             return false;
         };
-        if (!find(reply.argumentAt<1>(), 0)) { request->deleteLater(); return; }
+        const auto rootItem = reply.argumentAt<1>();
+        if (rootItem.truncated || !find(rootItem, 0)) { d->finishActivationRequest(request); return; }
 
         // Each update imports one level, keeping unrelated branches unloaded.
-        auto advance = [this, request, path, id, waiting = QPointer<QMenu>{}, requested = QSet<int>{}](QMenu *updated) mutable {
-            if (waiting && waiting != updated) return;
-            waiting.clear();
+        struct ActivationState {
+            QPointer<QMenu> waiting;
+            QSet<int> requested;
+        };
+        const auto state = QSharedPointer<ActivationState>::create();
+        auto advance = [this, request, path, id, state](QMenu *updated) {
+            if (d->m_activationRequest != request) return;
+            if (state->waiting && state->waiting != updated) return;
+            state->waiting.clear();
             for (qsizetype i = 0; i < path.size(); ++i) {
                 if (path.at(i) == 0) continue;
                 QAction *item = d->m_actionForId.value(path.at(i));
                 if (item) continue;
                 QMenu *parent = i > 0 ? d->menuForId(path.at(i - 1)) : nullptr;
                 const int parentId = i > 0 ? path.at(i - 1) : 0;
-                if (!parent || requested.contains(parentId)) { request->deleteLater(); return; }
-                requested.insert(parentId);
-                waiting = parent;
+                if (!parent || state->requested.contains(parentId)) { d->finishActivationRequest(request); return; }
+                state->requested.insert(parentId);
+                state->waiting = parent;
                 updateMenu(parent);
                 return;
             }
             QAction *target = d->m_actionForId.value(id);
-            disconnect(this, nullptr, request, nullptr);
-            request->deleteLater();
+            d->finishActivationRequest(request);
             if (target) Q_EMIT actionActivationRequested(target);
         };
         const QPointer<QObject> lifetime(request);
+        if (lifetime) {
+            connect(this, &DBusMenuImporter::menuUpdated, lifetime, advance);
+        }
         advance(nullptr);
-        if (lifetime) connect(this, &DBusMenuImporter::menuUpdated, lifetime, advance);
     });
 }
 
 void DBusMenuImporter::cancelActivationRequest()
 {
-    delete d->m_activationRequest.data();
+    d->cancelActivationRequest();
 }
 
 void DBusMenuImporter::slotGetLayoutFinished(QDBusPendingCallWatcher *watcher)
@@ -450,29 +526,66 @@ void DBusMenuImporter::slotGetLayoutFinished(QDBusPendingCallWatcher *watcher)
     const int parentId = watcher->property(DBUSMENU_PROPERTY_ID).toInt();
     watcher->deleteLater();
 
-    d->m_idsRefreshedByAboutToShow.remove(parentId);
-
-    QMenu *menu = d->menuForId(parentId);
+    QMenu *menu = d->menuForRequest(watcher);
+    if (!menu) return;
+    menu->setProperty(DBUSMENU_PROPERTY_PENDING, false);
 
     const QDBusPendingReply<uint, DBusMenuLayoutItem> reply = *watcher;
     if (!reply.isValid()) {
         qCWarning(DBUSMENUQT) << reply.error().message();
-        if (menu) {
-            Q_EMIT menuUpdated(menu);
-        }
+        Q_EMIT menuUpdated(menu);
         return;
     }
 
-#ifdef BENCHMARK
-    qCDebug(DBUSMENUQT) << "- items received:" << sChrono.elapsed() << "ms";
-#endif
     const DBusMenuLayoutItem rootItem = reply.argumentAt<1>();
 
-    if (!menu) {
-        qCDebug(DBUSMENUQT) << "No menu for id" << parentId;
+    if (rootItem.truncated) {
+        qCWarning(DBUSMENUQT) << "Ignoring menu layout exceeding" << MAX_TOTAL_ACTIONS << "actions for" << parentId;
+        Q_EMIT menuUpdated(menu);
         return;
     }
 
+    if (parentId == 0 && rootItem.id != 0) {
+        qCWarning(DBUSMENUQT) << "Ignoring root menu layout with nonzero root ID" << rootItem.id;
+        Q_EMIT menuUpdated(menu);
+        return;
+    }
+
+    // The request identifies the target menu. KDE's GMenu proxy may return
+    // the referenced submenu's root ID instead of the requested entry's ID.
+
+    int childCount = rootItem.children.count();
+    if (childCount > MAX_ACTIONS_PER_MENU) {
+        qCWarning(DBUSMENUQT) << "Menu children count" << childCount << "exceeds limit" << MAX_ACTIONS_PER_MENU << ". Truncating.";
+        childCount = MAX_ACTIONS_PER_MENU;
+    }
+
+    QSet<int> newIds;
+    newIds.reserve(childCount);
+    for (int i = 0; i < childCount; ++i) {
+        const int id = rootItem.children.at(i).id;
+        QAction *existing = d->m_actionForId.value(id);
+        QMenu *subMenu = existing ? existing->menu() : nullptr;
+        bool createsCycle = false;
+        // A direct child cannot be an ancestor of its own parent.
+        if (subMenu && subMenu->parentWidget() != menu) {
+            // QMenu popups are windows: follow ownership across window boundaries.
+            for (QWidget *ancestor = menu; ancestor; ancestor = ancestor->parentWidget()) {
+                if (ancestor == subMenu) {
+                    createsCycle = true;
+                    break;
+                }
+            }
+        }
+        if (newIds.contains(id) || id == 0 || id == parentId || id == rootItem.id || createsCycle) {
+            qCWarning(DBUSMENUQT) << "Ignoring invalid menu layout for" << parentId << "with child ID" << id;
+            Q_EMIT menuUpdated(menu);
+            return;
+        }
+        newIds.insert(id);
+    }
+
+    menu->setProperty(DBUSMENU_PROPERTY_ROOT_ID, rootItem.id);
     menu->setUpdatesEnabled(false);
 
     const auto actionIdentity = [](const QAction *action) {
@@ -486,19 +599,7 @@ void DBusMenuImporter::slotGetLayoutFinished(QDBusPendingCallWatcher *watcher)
     const QPointer<QAction> selectedAction(menu->activeAction());
     const QVariantList selectedIdentity = selectedAction ? actionIdentity(selectedAction) : QVariantList();
 
-    int childCount = rootItem.children.count();
-    if (childCount > MAX_ACTIONS_PER_MENU) {
-        qCWarning(DBUSMENUQT) << "Menu children count" << childCount << "exceeds limit" << MAX_ACTIONS_PER_MENU << ". Truncating.";
-        childCount = MAX_ACTIONS_PER_MENU;
-    }
-
     const auto actions = menu->actions();
-    QSet<int> newIds;
-    newIds.reserve(childCount);
-    for (int i = 0; i < childCount; ++i) {
-        newIds.insert(rootItem.children.at(i).id);
-    }
-
     // 1. Remove actions no longer present and keep valid ones in currentActions
     QList<QAction *> currentActions;
     currentActions.reserve(actions.count());
@@ -506,11 +607,13 @@ void DBusMenuImporter::slotGetLayoutFinished(QDBusPendingCallWatcher *watcher)
         const int id = action->property(DBUSMENU_PROPERTY_ID).toInt();
         if (!newIds.contains(id)) {
             menu->removeAction(action);
-            if (QMenu *subMenu = action->menu()) {
-                subMenu->deleteLater();
+            if (action->parent() == menu) {
+                d->forgetAction(action);
+                if (QMenu *subMenu = action->menu()) {
+                    subMenu->deleteLater();
+                }
+                action->deleteLater();
             }
-            action->deleteLater();
-            d->m_actionForId.remove(id);
         } else {
             currentActions.append(action);
         }
@@ -527,12 +630,18 @@ void DBusMenuImporter::slotGetLayoutFinished(QDBusPendingCallWatcher *watcher)
     for (int i = 0; i < childCount; ++i) {
         const DBusMenuLayoutItem &dbusMenuItem = rootItem.children.at(i);
         QAction *action = d->m_actionForId.value(dbusMenuItem.id);
+        const bool isExistingAction = action != nullptr;
 
         if (action) {
-            // Update properties
-            d->updateAction(action, dbusMenuItem.properties);
             if (action->parent() != menu) {
+                // Detach before the old parent's next layout can delete the action.
+                if (auto *previousMenu = qobject_cast<QMenu *>(action->parent())) {
+                    previousMenu->removeAction(action);
+                }
                 action->setParent(menu);
+                if (QMenu *subMenu = action->menu()) {
+                    subMenu->setParent(menu, subMenu->windowFlags());
+                }
             }
         } else {
             // Create
@@ -570,6 +679,9 @@ void DBusMenuImporter::slotGetLayoutFinished(QDBusPendingCallWatcher *watcher)
 
         if (before != action) {
             menu->insertAction(before, action);
+        }
+        if (isExistingAction) {
+            d->updateAction(action, dbusMenuItem.properties);
         }
 
         finalActions.append(action);
@@ -626,14 +738,15 @@ void DBusMenuImporter::updateMenu(QMenu *menu)
 
     const int id = action->property(DBUSMENU_PROPERTY_ID).toInt();
 
-    if (d->m_idsRefreshedByAboutToShow.contains(id)) {
+    if (menu->property(DBUSMENU_PROPERTY_PENDING).toBool()) {
         return; // Update already in progress, ignore re-entrant call.
     }
-    d->m_idsRefreshedByAboutToShow << id;
+    menu->setProperty(DBUSMENU_PROPERTY_PENDING, true);
 
     const auto call = d->m_interface->AboutToShow(id);
     QDBusPendingCallWatcher *watcher = new QDBusPendingCallWatcher(call, this);
     watcher->setProperty(DBUSMENU_PROPERTY_ID, id);
+    d->stampRequest(watcher, menu);
     connect(watcher, &QDBusPendingCallWatcher::finished, this, &DBusMenuImporter::slotAboutToShowDBusCallFinished);
 
     // Firefox deliberately ignores "aboutToShow" whereas Qt ignores" opened", so we'll just send both all the time...
@@ -645,22 +758,15 @@ void DBusMenuImporter::slotAboutToShowDBusCallFinished(QDBusPendingCallWatcher *
     const int id = watcher->property(DBUSMENU_PROPERTY_ID).toInt();
     watcher->deleteLater();
 
-    QMenu *menu = d->menuForId(id);
-    if (!menu) {
-        d->m_idsRefreshedByAboutToShow.remove(id);
-        return;
-    }
+    QMenu *menu = d->menuForRequest(watcher);
+    if (!menu) return;
 
     const QDBusPendingReply<bool> reply = *watcher;
     if (reply.isError()) {
-        d->m_idsRefreshedByAboutToShow.remove(id);
         qCWarning(DBUSMENUQT) << "Call to AboutToShow() failed:" << reply.error().message();
-        Q_EMIT menuUpdated(menu);
-        return;
     }
-    // We used to only refresh if needRefresh was true.
-    // However, some servers are buggy and don't signal correctly, or signals are lost.
-    // Since this is called JIT before showing a menu, always refreshing is safer
+    // Always fetch the layout: exporters may miss updates or not implement
+    // AboutToShow, and this activation may have superseded an earlier refresh.
     d->refresh(id);
 }
 
@@ -697,22 +803,25 @@ void DBusMenuImporter::retryEmptySubMenu(QMenu *menu)
     auto *request = new QObject(this);
     const QPointer<QMenu> parentMenu(parent);
     const QPointer<QAction> requestedAction(action);
+    const QPointer<QMenu> requestedMenu(menu);
     connect(parent, &QMenu::aboutToHide, request, [request] { request->setProperty("cancelled", true); });
     connect(parent, &QMenu::hovered, request, [request, requestedAction](QAction *hovered) {
         if (hovered != requestedAction) request->setProperty("cancelled", true);
     });
-    connect(this, &DBusMenuImporter::menuUpdated, request, [request, parentMenu, requestedAction, menu](QMenu *updated) {
-        if (updated != menu) return;
-        QTimer::singleShot(0, request, [request, parentMenu, requestedAction] {
+    connect(this, &DBusMenuImporter::menuUpdated, request, [request, parentMenu, requestedAction, requestedMenu](QMenu *updated) {
+        if (!requestedMenu || updated != requestedMenu) return;
+        QTimer::singleShot(0, request, [request, parentMenu, requestedAction, requestedMenu] {
+            const QPointer<QObject> guard(request);
             if (!request->property("cancelled").toBool() && parentMenu && requestedAction
                 && parentMenu->isVisible() && parentMenu->activeAction() == requestedAction
-                && QApplication::activePopupWidget() == parentMenu && requestedAction->menu()
-                && !requestedAction->menu()->isVisible() && !requestedAction->menu()->actions().isEmpty()) {
+                && QApplication::activePopupWidget() == parentMenu && requestedMenu
+                && requestedAction->menu() == requestedMenu
+                && !requestedMenu->isVisible() && !requestedMenu->actions().isEmpty()) {
                 const auto key = parentMenu->layoutDirection() == Qt::RightToLeft ? Qt::Key_Left : Qt::Key_Right;
                 QKeyEvent event(QEvent::KeyPress, key, Qt::NoModifier);
                 QCoreApplication::sendEvent(parentMenu, &event);
             }
-            request->deleteLater();
+            if (guard) guard->deleteLater();
         });
     });
     QTimer::singleShot(5000, request, &QObject::deleteLater);

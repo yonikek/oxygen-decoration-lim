@@ -30,12 +30,13 @@
 #include <QMenu>
 #include <QLineEdit>
 #include <QPointer>
+#include <QString>
 #include <QVector>
 
 class QTimer;
 class QVariantAnimation;
 
-namespace Material
+namespace OxygenLim
 {
 
 class Decoration;
@@ -143,7 +144,20 @@ private:
 
     void trigger(int index);
 
+    struct MenuRebuildState {
+        bool searchOpen = false;
+        bool searchVisible = false;
+        bool overflowOpen = false;
+        QPointer<QAction> overflowAction;
+        QPointer<QMenu> currentMenu;
+        QString searchQuery;
+    };
+
+    MenuRebuildState captureMenuRebuildState() const;
+    void restoreMenuRebuildState(const MenuRebuildState &state);
+    void scheduleMenuRebuildPopupRestoration(const MenuRebuildState &state, bool rebuildButtons);
     void resetButtons(bool closeSearchMenu = true);
+    void closeOverflowMenu();
     void setupSearchMenu();
     void repositionSearchMenu();
     AppMenuButton *getAppMenuButton(int index) const;
@@ -203,7 +217,8 @@ private:
 
 
     friend class AppMenuButton;
+    friend class Button;
     friend class Decoration;
 };
 
-} // namespace Material
+} // namespace OxygenLim

@@ -21,7 +21,7 @@
 // own
 #include "AppMenuButtonGroup.h"
 #include "AppMenuSearch.h"
-#include "Material.h"
+#include "OxygenLim.h"
 #include "BuildConfig.h"
 #include "AppMenuModel.h"
 #include "Decoration.h"
@@ -56,7 +56,7 @@
 #include <functional>
 #include <utility>
 
-namespace Material
+namespace OxygenLim
 {
 
 AppMenuButtonGroup::AppMenuButtonGroup(Decoration *decoration)
@@ -377,6 +377,17 @@ KDecoration3::DecorationButton* AppMenuButtonGroup::buttonAt(QPoint pos) const
     return nullptr;
 }
 
+void AppMenuButtonGroup::closeOverflowMenu()
+{
+    // Hiding can run synchronous callbacks. Keep the old popup separate from
+    // any replacement and check whether it survived before scheduling deletion.
+    const QPointer<QMenu> menu = std::exchange(m_overflowMenu, nullptr);
+    if (menu) {
+        menu->hide();
+        if (menu) menu->deleteLater();
+    }
+}
+
 void AppMenuButtonGroup::resetButtons(bool closeSearchMenu)
 {
     // Structural updates preserve the open search popup; a full reset (for
@@ -410,11 +421,7 @@ void AppMenuButtonGroup::resetButtons(bool closeSearchMenu)
     m_overflowIndex = -1;
     m_searchIndex = -1;
 
-    if (m_overflowMenu) {
-        m_overflowMenu->hide();
-        m_overflowMenu->deleteLater();
-        m_overflowMenu = nullptr;
-    }
+    closeOverflowMenu();
 
     // An empty button list must not prevent the logical state above from being reset.
     if (buttons().isEmpty()) {
@@ -523,6 +530,74 @@ void AppMenuButtonGroup::performDebouncedMenuUpdate()
     }
 }
 
+AppMenuButtonGroup::MenuRebuildState AppMenuButtonGroup::captureMenuRebuildState() const
+{
+    MenuRebuildState state;
+    state.searchOpen = m_currentIndex == m_searchIndex && m_searchIndex != -1;
+    state.searchVisible = state.searchOpen && m_searchMenu && m_searchMenu->isVisible();
+    state.overflowOpen = m_currentIndex == m_overflowIndex
+        && m_overflowIndex != -1 && m_overflowMenu && m_overflowMenu->isVisible();
+    state.overflowAction = state.overflowOpen ? m_overflowMenu->activeAction() : nullptr;
+    state.currentMenu = m_currentMenu;
+    state.searchQuery = m_searchLineEdit ? m_searchLineEdit->text() : QString();
+    return state;
+}
+
+void AppMenuButtonGroup::restoreMenuRebuildState(const MenuRebuildState &state)
+{
+    const int indexToRestore = state.searchOpen && m_searchIndex != -1 ? m_searchIndex : -1;
+    if (indexToRestore != -1) {
+        setCurrentIndex(indexToRestore);
+        m_currentMenu = state.currentMenu;
+
+        if (AppMenuButton *button = getAppMenuButton(m_currentIndex)) {
+            button->setChecked(true);
+        }
+
+        if (state.searchVisible) {
+            m_searchUiVisible = true;
+        }
+
+        if (state.searchOpen && !state.searchQuery.isEmpty() && m_searchLineEdit) {
+            m_searchLineEdit->setText(state.searchQuery);
+            m_searchDebounceTimer->start();
+        }
+    } else if (state.searchOpen && m_searchMenu && m_searchMenu->isVisible()) {
+        // The rebuilt menu no longer has a search button, so don't leave
+        // its popup visible without a corresponding control.
+        m_searchMenu->hide();
+    }
+}
+
+void AppMenuButtonGroup::scheduleMenuRebuildPopupRestoration(const MenuRebuildState &state, bool rebuildButtons)
+{
+    if (state.searchOpen && state.searchVisible) {
+        // The search button may have moved during the rebuild. Reposition the
+        // still-open popup after the layout has had a chance to update geometry.
+        QTimer::singleShot(0, this, [this]() {
+            if (m_searchMenu && m_searchMenu->isVisible() && m_searchButton) {
+                repositionSearchMenu();
+            }
+        });
+    }
+
+    if (state.overflowOpen && rebuildButtons) {
+        // Recreate the overflow popup only if the rebuilt layout still needs it.
+        // QAction pointers remain valid only while the model keeps the action.
+        QTimer::singleShot(0, this, [this, savedAction = state.overflowAction]() {
+            if (!overflowing() || !m_overflowButton || !m_overflowButton->isVisible()) {
+                return;
+            }
+
+            triggerOverflow();
+
+            if (m_overflowMenu && savedAction && m_overflowMenu->actions().contains(savedAction)) {
+                m_overflowMenu->setActiveAction(savedAction);
+            }
+        });
+    }
+}
+
 void AppMenuButtonGroup::updateAppMenuModel()
 {
     m_search->invalidateCandidates();
@@ -556,16 +631,8 @@ void AppMenuButtonGroup::updateAppMenuModel()
         const auto actions = menu->actions();
         const int menuActionCount = actions.count();
 
-        // Preserve current menu state if possible
-        const bool wasSearchOpen = (m_currentIndex == m_searchIndex && m_searchIndex != -1);
-        const bool wasSearchVisible = wasSearchOpen && m_searchMenu && m_searchMenu->isVisible();
-        const bool wasOverflowOpen = (m_currentIndex == m_overflowIndex
-                                      && m_overflowIndex != -1
-                                      && m_overflowMenu
-                                      && m_overflowMenu->isVisible());
-        QPointer<QAction> savedOverflowAction = wasOverflowOpen ? m_overflowMenu->activeAction() : nullptr;
-        QPointer<QMenu> previousMenu = m_currentMenu;
-        const QString savedQuery = m_searchLineEdit ? m_searchLineEdit->text() : QString();
+        // Preserve current menu state if possible.
+        const MenuRebuildState savedState = captureMenuRebuildState();
 
         // Rebuild when the menu's action identity or order changes, even if
         // the number of actions stays the same. Otherwise an open overflow
@@ -644,68 +711,15 @@ void AppMenuButtonGroup::updateAppMenuModel()
             }
         }
 
-        // Restore state
-        int indexToRestore = -1;
-        if (wasSearchOpen && m_searchIndex != -1) {
-            indexToRestore = m_searchIndex;
-        }
-
-        if (indexToRestore != -1) {
-            setCurrentIndex(indexToRestore);
-            m_currentMenu = previousMenu;
-
-            if (AppMenuButton *b = getAppMenuButton(m_currentIndex)) {
-                b->setChecked(true);
-            }
-
-            if (wasSearchOpen && wasSearchVisible) {
-                m_searchUiVisible = true;
-            }
-
-            if (wasSearchOpen && !savedQuery.isEmpty() && m_searchLineEdit) {
-                m_searchLineEdit->setText(savedQuery);
-                m_searchDebounceTimer->start();
-            }
-        } else if (wasSearchOpen && m_searchMenu && m_searchMenu->isVisible()) {
-            // The rebuilt menu no longer has a search button, so don't leave
-            // its popup visible without a corresponding control.
-            m_searchMenu->hide();
-        }
-
         if (menuActionCount > 0) {
             m_resetTimer->stop();
             m_menuLoadFallbackTimer->stop();
             m_menuLoadedOnce = true;
         }
 
+        restoreMenuRebuildState(savedState);
         Q_EMIT menuUpdated();
-
-        // The search button may have moved during the rebuild. Reposition the
-        // still-open popup after the layout has had a chance to update geometry.
-        if (wasSearchOpen && wasSearchVisible) {
-            QTimer::singleShot(0, this, [this]() {
-                if (m_searchMenu && m_searchMenu->isVisible() && m_searchButton) {
-                    repositionSearchMenu();
-                }
-            });
-        }
-
-        // Recreate the overflow popup only if the rebuilt layout still needs it.
-        // QAction pointers remain valid only while the model keeps the action.
-        if (wasOverflowOpen && rebuildButtons) {
-            QTimer::singleShot(0, this, [this, savedOverflowAction]() {
-                if (!overflowing() || !m_overflowButton || !m_overflowButton->isVisible()) {
-                    return;
-                }
-
-                triggerOverflow();
-
-                if (m_overflowMenu && savedOverflowAction
-                    && m_overflowMenu->actions().contains(savedOverflowAction)) {
-                    m_overflowMenu->setActiveAction(savedOverflowAction);
-                }
-            });
-        }
+        scheduleMenuRebuildPopupRestoration(savedState, rebuildButtons);
     }
 }
 
@@ -892,7 +906,7 @@ void AppMenuButtonGroup::popupMenu(QMenu *menu, int buttonIndex)
 
 void AppMenuButtonGroup::handleMenuButtonTrigger(int buttonIndex)
 {
-    if (!m_appMenuModel || !m_appMenuModel->menu() || buttonIndex >= m_appMenuModel->menu()->actions().count()) {
+    if (buttonIndex < 0 || !m_appMenuModel || !m_appMenuModel->menu() || buttonIndex >= m_appMenuModel->menu()->actions().count()) {
         return; // Index out of bounds
     }
 
@@ -941,10 +955,12 @@ void AppMenuButtonGroup::handleOverflowTrigger()
         return;
     }
 
+    closeOverflowMenu();
     if (m_overflowMenu) {
-        m_overflowMenu->hide();
-        m_overflowMenu->deleteLater();
-        m_overflowMenu = nullptr;
+        return; // A hide callback has already opened a replacement.
+    }
+    if (!overflowing() || !m_overflowButton || !m_overflowButton->isVisible() || !m_overflowButton->isEnabled()) {
+        return; // A hide callback may have changed the button layout.
     }
 
     auto *actionMenu = new NavigableMenu(qobject_cast<Decoration *>(decoration()));
@@ -1378,4 +1394,4 @@ void AppMenuButtonGroup::handleHoverMove(const QPointF &pos)
     }
 }
 
-} // namespace Material
+} // namespace OxygenLim
